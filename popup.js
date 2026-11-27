@@ -33,7 +33,10 @@ const toPanelButton = $('#to-panel');
 const toPopupButton = $('#to-popup');
 const openInSelect = $('#open-in');
 const popupViews = api.extension?.getViews ? api.extension.getViews({ type: 'popup' }) : [];
+const detachedTabId = Number(new URLSearchParams(location.search).get('tabId')) || null;
+const isWindow = detachedTabId !== null;
 const isPanel = !popupViews.includes(window);
+const toWindowButton = $('#to-window');
 let windowId = null;
 const USER_SCROLL_PAUSE = 2500;
 const gridScroller = $('.content');
@@ -1092,9 +1095,18 @@ document.addEventListener('keydown', (event) => {
   openInSelect.value = options.openIn;
   document.body.classList.toggle('panel', isPanel);
   toPanelButton.hidden = isPanel || !canOpenPanel();
-  toPopupButton.hidden = !isPanel;
+  toPopupButton.hidden = !isPanel || isWindow;
+  toWindowButton.hidden = isWindow;
+  document.body.classList.toggle('window', isWindow);
 
-  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+  let tab = null;
+  if (isWindow) {
+    tab = await api.tabs.get(detachedTabId).catch(() => null);
+  }
+  if (!tab) {
+    const query = isWindow ? { active: true, windowType: 'normal' } : { active: true, currentWindow: true };
+    [tab] = await api.tabs.query(query);
+  }
   windowId = tab.windowId;
   await attachToTab(tab);
   startLive();
@@ -1146,6 +1158,36 @@ async function attachToTab(tab) {
   scanStatus.hidden = true;
 
   await scan(false);
+}
+
+toWindowButton.addEventListener('click', async () => {
+  const width = Math.max(480, options.windowWidth);
+  const height = Math.max(400, options.windowHeight);
+
+  await api.windows.create({
+    url: api.runtime.getURL(`popup.html?tabId=${tabId}`),
+    type: 'popup',
+    width,
+    height
+  });
+
+  if (isPanel) {
+    closePanel();
+  } else {
+    window.close();
+  }
+});
+
+if (isWindow) {
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(async () => {
+      options.windowWidth = window.outerWidth;
+      options.windowHeight = window.outerHeight;
+      await saveOptions(options);
+    }, 500);
+  });
 }
 
 function canOpenPanel() {

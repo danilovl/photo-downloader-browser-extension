@@ -8,6 +8,8 @@ const DEFAULT_OPTIONS = {
   saveAs: false,
   followPage: true,
   openIn: 'popup',
+  windowWidth: 1100,
+  windowHeight: 820,
   hoverButton: 'all',
   hoverDisabledSites: []
 };
@@ -84,7 +86,8 @@ function videoFileName(url) {
 }
 
 function svgNode(markup) {
-  const parsed = new DOMParser().parseFromString(markup, 'image/svg+xml');
+  const source = markup.includes('xmlns=') ? markup : markup.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
+  const parsed = new DOMParser().parseFromString(source, 'image/svg+xml');
 
   return document.importNode(parsed.documentElement, true);
 }
