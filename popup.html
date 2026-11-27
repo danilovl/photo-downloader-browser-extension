@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Photo Downloader</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="header">
+    <img class="logo" src="icons/icon-48.png" alt="">
+    <div class="heading">
+      <h1>Photo Downloader</h1>
+      <p class="site"><span id="site">—</span><span id="live" class="live" title="New photos appear here automatically while you scroll the page">Live</span></p>
+    </div>
+    <button id="to-panel" class="icon-button" title="Open in the side panel — stays open while you click on the page">
+      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+    </button>
+    <button id="to-popup" class="icon-button" title="Open as popup and close the side panel" hidden>
+      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="12" rx="2"/><path d="M9 20h6"/><path d="M12 16v4"/></svg>
+    </button>
+    <button id="rescan" class="icon-button" title="Scan again">
+      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>
+    </button>
+  </header>
+
+  <section class="controls">
+    <div class="tabs" id="kind-tabs" role="tablist">
+      <button data-kind="all" class="active">All <span data-count="all">0</span></button>
+      <button data-kind="photo">Photos <span data-count="photo">0</span></button>
+      <button data-kind="videofile">Videos <span data-count="videofile">0</span></button>
+      <button data-kind="video">Covers <span data-count="video">0</span></button>
+      <button data-kind="frame">Frames <span data-count="frame">0</span></button>
+    </div>
+
+    <div class="row">
+      <div class="segmented" id="mode" title="What to download for each photo">
+        <button data-mode="originals">Original</button>
+        <button data-mode="previews">Preview</button>
+        <button data-mode="both">Both</button>
+      </div>
+      <label class="field">
+        <span>Min</span>
+        <select id="min-size">
+          <option value="0">any</option>
+          <option value="100">100 px</option>
+          <option value="300">300 px</option>
+          <option value="600">600 px</option>
+          <option value="1000">1000 px</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="row ig-row" id="ig-row" hidden>
+      <span class="ig-label">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r=".6" fill="currentColor"/></svg>
+        Instagram posts
+      </span>
+      <div class="segmented" id="ig-mode">
+        <button data-ig-mode="full" title="All slides of the post in full size and videos as mp4 with sound">Full post + video</button>
+        <button data-ig-mode="image" title="Only the image shown on the page">Shown image</button>
+      </div>
+    </div>
+
+    <div class="scan">
+      <button id="auto-scan" class="scan-button">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
+        <span>Auto scan — scroll the whole page</span>
+      </button>
+      <button id="stop-scan" class="stop-button" hidden>Stop</button>
+      <div id="progress" class="progress" hidden><div class="progress-bar"></div></div>
+      <p id="scan-status" class="scan-status" hidden></p>
+    </div>
+  </section>
+
+  <section id="active-post" class="active-post" hidden></section>
+
+  <div class="content-wrap">
+  <div id="toast" class="toast" role="status"></div>
+  <main class="content">
+    <div id="loader" class="loader"><span class="spinner"></span>Looking for photos…</div>
+    <div id="grid" class="grid"></div>
+    <div id="empty" class="empty" hidden>
+      <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></svg>
+      <p id="empty-text">No photos here. Try “Auto scan” or a smaller minimum size.</p>
+    </div>
+  </main>
+  </div>
+
+  <footer class="footer">
+    <label class="check">
+      <input type="checkbox" id="select-all">
+      <span id="counter">0 selected</span>
+    </label>
+    <details class="settings">
+      <summary title="Settings">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </summary>
+      <div class="settings-panel">
+        <label class="setting">
+          <span>Open in <em>side panel stays open while you click on the page</em></span>
+          <select id="open-in">
+            <option value="popup">Popup</option>
+            <option value="panel">Side panel</option>
+          </select>
+        </label>
+        <hr>
+        <label class="setting">
+          <span>Download button on photos <em>appears when you hover a photo or video</em></span>
+          <select id="hover-mode">
+            <option value="all">Everywhere</option>
+            <option value="instagram">Instagram only</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
+        <label class="switch" id="hover-site-row"><input type="checkbox" id="hover-site"><span></span>Off on this site <em id="hover-site-name">this site</em></label>
+        <hr>
+        <label class="switch"><input type="checkbox" id="follow-page"><span></span>Follow page scroll <em>the grid scrolls together with the page and shows new photos</em></label>
+        <hr>
+        <label class="switch"><input type="checkbox" id="folder-by-site"><span></span>Folder per site <em>Downloads/Photos/&lt;site&gt;</em></label>
+        <label class="switch"><input type="checkbox" id="save-as"><span></span>Ask where to save <em>single file only</em></label>
+      </div>
+    </details>
+    <button id="download" class="primary" disabled>
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
+      <span id="download-label">Download</span>
+    </button>
+  </footer>
+
+  <script src="common.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
