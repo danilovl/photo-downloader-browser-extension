@@ -232,9 +232,66 @@
 
   const sendDownload = (items) => runtime.sendMessage({ type: 'download', items, pageUrl: location.href });
 
-  const resolvePostItems = async (shortcode, onlyVideos) => {
+  // The file name part of a CDN url: the same image has different query parameters
+  // on the page and in the API answer.
+  const fileKey = (url) => {
+    try {
+      return new URL(url, document.baseURI).pathname.split('/').pop() || null;
+    } catch {
+      return null;
+    }
+  };
+
+  // Position of the slide in an Instagram carousel: slides are <li> moved with translateX.
+  const slideIndex = (element) => {
+    const slide = element.closest('li');
+    const width = slide?.getBoundingClientRect().width;
+    if (!slide || !width || slide.parentElement?.children.length < 2) {
+      return -1;
+    }
+    const transform = getComputedStyle(slide).transform;
+    if (!transform || transform === 'none') {
+      return -1;
+    }
+
+    return Math.round(new DOMMatrixReadOnly(transform).m41 / width);
+  };
+
+  const inCarousel = (element) => {
+    const slide = element.closest('li');
+
+    return Boolean(slide?.parentElement && slide.parentElement.querySelectorAll(':scope > li').length > 1);
+  };
+
+  // The one video of a post the pointer is over, or null when it cannot be told apart.
+  const pickHoveredVideo = (media, target) => {
+    const videos = media.filter((item) => item.type === 'video');
+    if (videos.length <= 1) {
+      return videos[0] ?? null;
+    }
+
+    const cover = target.kind === 'video' ? findCover(target.element) : target.url;
+    const key = cover && fileKey(cover);
+    const byCover = key && videos.find((item) => item.cover && fileKey(item.cover) === key);
+    if (byCover) {
+      return byCover;
+    }
+
+    const index = slideIndex(target.element);
+    const bySlide = media[index];
+
+    return bySlide?.type === 'video' ? bySlide : null;
+  };
+
+  const resolvePostItems = async (shortcode, onlyVideos, target = null) => {
     const post = await photoDownloaderResolveInstagram(shortcode);
-    const media = onlyVideos ? post.media.filter((item) => item.type === 'video') : post.media;
+    let media = onlyVideos ? post.media.filter((item) => item.type === 'video') : post.media;
+    if (onlyVideos && target) {
+      const hovered = pickHoveredVideo(post.media, target);
+      if (hovered) {
+        media = [hovered];
+      }
+    }
     if (media.length === 0) {
       throw new Error(onlyVideos ? 'This post has no video' : 'Nothing to download');
     }
@@ -376,9 +433,15 @@
         transition: background .15s, transform .15s;
       }
       button:hover { background: rgba(20, 20, 24, .82); transform: translateY(-1px); }
-      button.primary { background: linear-gradient(135deg, #7c3aed, #db2777); border-color: transparent; }
-      button.done { background: #16a34a; border-color: #16a34a; }
-      button.error { background: #dc2626; border-color: #dc2626; }
+      button:focus { outline: none; }
+      button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+      /* Opaque buttons: no backdrop blur (Chrome may paint it as a square behind the pill)
+         and the gradient spans the border box, so it does not repeat under the border. */
+      button.primary, button.done, button.error { backdrop-filter: none; }
+      button.primary, button.primary:hover { background: linear-gradient(135deg, #7c3aed, #db2777) border-box; border-color: transparent; }
+      button.primary:hover { filter: brightness(1.08); }
+      button.done, button.done:hover { background: #16a34a; border-color: #16a34a; }
+      button.error, button.error:hover { background: #dc2626; border-color: #dc2626; }
       button.busy { pointer-events: none; opacity: .85; }
       button[hidden] { display: none; }
       .bar.compact { gap: 4px; }
@@ -625,7 +688,7 @@
     if (action === 'video' || action === 'post') {
       setButtonState(button, 'busy');
       try {
-        const items = await resolvePostItems(target.shortcode, action === 'video');
+        const items = await resolvePostItems(target.shortcode, action === 'video', action === 'video' ? target : null);
         await sendDownload(items);
         setButtonState(button, 'done', items.length > 1 ? `${items.length} files` : 'Saved');
       } catch (error) {
@@ -681,6 +744,7 @@
       return;
     }
     current = null;
+    overBar = false;
     bar.classList.remove('visible');
     hideMenu();
   };
@@ -773,7 +837,8 @@
       hideMenu();
       buttons.video.hidden = !canVideo;
       buttons.photo.hidden = target.kind !== 'photo';
-      buttons.post.hidden = !target.shortcode || target.kind !== 'photo';
+      // A photo may be one slide of a post; a video only offers the whole post inside a carousel.
+      buttons.post.hidden = !target.shortcode || !(target.kind === 'photo' || (isVideo && inCarousel(target.element)));
       buttons.cover.hidden = !(target.kind === 'reel-cover' || (isVideo && findCover(target.element)));
       buttons.frame.hidden = !isVideo;
     }
@@ -792,6 +857,54 @@
   // Top right corner of the visible part of the element. When the full bar is wider than
   // the element (small thumbnails, trailers), show icons only so it does not stick out.
   let compactFor = null;
+  const CONTROL_SELECTOR = 'button, a[href], [role="button"], [role="link"], [tabindex]:not([tabindex="-1"])';
+  const avoidFor = { element: null, shift: 0 };
+  let overBar = false;
+  for (const element of [bar, menu]) {
+    element.addEventListener('pointerenter', () => {
+      overBar = true;
+    });
+    element.addEventListener('pointerleave', () => {
+      overBar = false;
+    });
+  }
+
+  // Bottom edge of the small clickable page controls under the bar, or null when there are none.
+  const controlsBottomUnder = (barRect, media) => {
+    let bottom = null;
+    const seen = new Set();
+    const xs = [];
+    for (let x = barRect.left + 4; x < barRect.right; x += 14) {
+      xs.push(x);
+    }
+    xs.push(barRect.right - 4);
+
+    for (const x of xs) {
+      for (const y of [barRect.top + 4, barRect.top + barRect.height / 2, barRect.bottom - 4]) {
+        for (const element of document.elementsFromPoint(x, y)) {
+          if (element === host || host.contains(element)) {
+            continue;
+          }
+          const control = element.closest(CONTROL_SELECTOR);
+          if (!control || seen.has(control)) {
+            continue;
+          }
+          seen.add(control);
+          // The media itself is often wrapped in a link: only small controls count.
+          if (media && control.contains(media)) {
+            continue;
+          }
+          const box = control.getBoundingClientRect();
+          if (box.width > 0 && box.width <= 120 && box.height > 0 && box.height <= 80) {
+            bottom = Math.max(bottom ?? -Infinity, box.bottom);
+          }
+        }
+      }
+    }
+
+    return bottom;
+  };
+
   const positionBar = (rect) => {
     const key = `${Math.round(rect.width)}|${[...bar.children].map((button) => (button.hidden ? 0 : 1)).join('')}`;
     if (compactFor !== key) {
@@ -802,8 +915,32 @@
     const margin = bar.classList.contains('compact') ? 6 : 12;
     // Real size on screen, not CSS pixels: they differ when the page is zoomed.
     const width = bar.getBoundingClientRect().width;
-    const left = Math.max(rect.left + margin, rect.right - width - margin);
-    moveTo(bar, Math.max(0, Math.min(left, window.innerWidth - width - 4)), rect.top + margin);
+    const left = Math.max(0, Math.min(Math.max(rect.left + margin, rect.right - width - margin), window.innerWidth - width - 4));
+    let top = rect.top + margin;
+    moveTo(bar, left, top);
+
+    // Instagram only: do not cover the post's own controls in that corner (the "..." menu,
+    // mute), move the bar down below them while it still fits on the element. Checked once
+    // per element, so the bar never runs away from the cursor. Elsewhere (YouTube shows and
+    // hides its hover buttons all the time) the bar stays in the corner.
+    if (isInstagram && !overBar && avoidFor.element !== current?.element) {
+      avoidFor.element = current?.element;
+      avoidFor.shift = 0;
+      const below = controlsBottomUnder(bar.getBoundingClientRect(), current?.element);
+      if (below !== null) {
+        const height = bar.getBoundingClientRect().height;
+        if (below + 6 + height <= rect.bottom - margin) {
+          avoidFor.shift = below + 6 - top;
+        }
+      }
+    }
+    if (!isInstagram) {
+      avoidFor.shift = 0;
+    }
+    if (avoidFor.shift > 0) {
+      top += avoidFor.shift;
+      moveTo(bar, left, top);
+    }
     if (menu.classList.contains('visible')) {
       placeMenu();
     }
@@ -825,7 +962,9 @@
         return;
       }
       followFrames++;
-      const busy = Boolean(bar.querySelector('.busy')) || menu.classList.contains('visible');
+      // While the pointer is on the bar the page may lose its own hover state and swap
+      // the media (YouTube preview, controls): keep the bar still until the pointer leaves.
+      const busy = Boolean(bar.querySelector('.busy')) || menu.classList.contains('visible') || overBar;
       ensureHost();
 
       // React / Vue re-rendered the media, a trailer replaced the cover or something slid
