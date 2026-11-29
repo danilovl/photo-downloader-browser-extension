@@ -1,5 +1,14 @@
 function photoDownloaderShortcodeFrom(value) {
-  const match = String(value ?? '').match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]{5,})/);
+  const text = String(value ?? '');
+  const highlight = text.match(/\/stories\/highlights\/(\d+)/);
+  if (highlight) {
+    return `highlight_${highlight[1]}`;
+  }
+  const story = text.match(/\/stories\/[^/?#]+\/(\d{5,})/);
+  if (story) {
+    return `story_${story[1]}`;
+  }
+  const match = text.match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]{5,})/);
 
   return match ? match[1] : null;
 }
@@ -32,14 +41,9 @@ function photoDownloaderExtension(url, fallback) {
   }
 }
 
-async function photoDownloaderResolveInstagram(shortcode) {
-  const id = photoDownloaderShortcodeToId(shortcode);
-  if (!id) {
-    throw new Error(`Unknown post code ${shortcode}`);
-  }
-
+async function photoDownloaderInstagramGet(path) {
   const pageFetch = globalThis.content?.fetch ? globalThis.content.fetch.bind(globalThis.content) : fetch;
-  const response = await pageFetch(`https://www.instagram.com/api/v1/media/${id}/info/`, {
+  const response = await pageFetch(`https://www.instagram.com/api/v1/${path}`, {
     credentials: 'include',
     headers: {
       Accept: 'application/json',
@@ -55,7 +59,58 @@ async function photoDownloaderResolveInstagram(shortcode) {
     throw new Error(`Instagram answered ${response.status}`);
   }
 
-  const data = await response.json();
+  return response.json();
+}
+
+function photoDownloaderMediaFrom(node, baseName) {
+  const video = photoDownloaderLargest(node.video_versions);
+  const image = photoDownloaderLargest(node.image_versions2?.candidates);
+  const source = video ?? image;
+  if (!source?.url) {
+    return null;
+  }
+
+  const extension = photoDownloaderExtension(source.url, video ? 'mp4' : 'jpg');
+
+  return {
+    type: video ? 'video' : 'photo',
+    cover: image?.url ?? null,
+    url: source.url,
+    width: source.width,
+    height: source.height,
+    name: `${baseName}.${extension}`
+  };
+}
+
+// A highlight has no media id in its URL: load the whole highlight reel.
+async function photoDownloaderResolveHighlight(code) {
+  const reelId = `highlight:${code.slice('highlight_'.length)}`;
+  const data = await photoDownloaderInstagramGet(`feed/reels_media/?reel_ids=${encodeURIComponent(reelId)}`);
+  const reel = data.reels?.[reelId] ?? data.reels_media?.[0];
+  const items = reel?.items ?? [];
+  if (items.length === 0) {
+    throw new Error('Highlight not found or not available');
+  }
+
+  const username = reel.user?.username ?? items[0].user?.username ?? 'instagram';
+  const media = items
+    .map((item) => photoDownloaderMediaFrom(item, `${username}_story_${item.pk ?? item.id}`))
+    .filter(Boolean);
+
+  return { shortcode: code, username, media };
+}
+
+async function photoDownloaderResolveInstagram(shortcode) {
+  if (shortcode.startsWith('highlight_')) {
+    return photoDownloaderResolveHighlight(shortcode);
+  }
+
+  const id = shortcode.startsWith('story_') ? shortcode.slice('story_'.length) : photoDownloaderShortcodeToId(shortcode);
+  if (!id) {
+    throw new Error(`Unknown post code ${shortcode}`);
+  }
+
+  const data = await photoDownloaderInstagramGet(`media/${id}/info/`);
   const item = data.items?.[0];
   if (!item) {
     throw new Error('Post not found or not available');
@@ -66,26 +121,7 @@ async function photoDownloaderResolveInstagram(shortcode) {
   const multiple = nodes.length > 1;
 
   const media = nodes
-    .map((node, index) => {
-      const video = photoDownloaderLargest(node.video_versions);
-      const image = photoDownloaderLargest(node.image_versions2?.candidates);
-      const source = video ?? image;
-      if (!source?.url) {
-        return null;
-      }
-
-      const extension = photoDownloaderExtension(source.url, video ? 'mp4' : 'jpg');
-      const number = multiple ? `_${index + 1}` : '';
-
-      return {
-        type: video ? 'video' : 'photo',
-        cover: image?.url ?? null,
-        url: source.url,
-        width: source.width,
-        height: source.height,
-        name: `${username}_${shortcode}${number}.${extension}`
-      };
-    })
+    .map((node, index) => photoDownloaderMediaFrom(node, `${username}_${shortcode}${multiple ? `_${index + 1}` : ''}`))
     .filter(Boolean);
 
   return { shortcode, username, media };

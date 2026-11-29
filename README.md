@@ -21,6 +21,8 @@ It has dedicated Instagram support: full-size photos, whole carousel posts, reel
   - on Instagram additionally **Post** (all slides of a carousel and its videos) and **Video** for reels (mp4 with sound).
 - **Hover Settings**: In the popup settings choose where the button appears — *Everywhere*, *Instagram only* or *Off* — and turn it off for the current site. Changes apply immediately to open tabs. The popup keeps finding and downloading photos and videos when the buttons are off.
 - **Instagram Carousels**: When a post is open (`/p/<code>/`, also `?img_index=N` or a post dialog over a profile), the popup loads the whole post through Instagram's API — every carousel slide in full size and videos as mp4 — even slides that are not loaded on the page yet. Navigating to another post adds its slides automatically. Slides of a post are shown as one group: while the post is open it is pinned in a separate block above the grid (*Viewing now*), so the grid keeps its scroll position; after closing it collapses into a stack tile in place of the photo you opened — click the stack to expand all related photos, the tick selects the whole post.
+- **Streaming Videos (HLS)**: Many sites play video as a `blob:` MediaSource stream fed from an `.m3u8` playlist. The extension notices these playlists, and the hover **Video** button on such a video offers the available qualities, downloads all segments (also AES-128 encrypted ones) and saves them as one `.mp4`: fMP4 streams are joined as is, MPEG-TS streams are repackaged to MP4 in the browser with [mux.js](https://github.com/videojs/mux.js) (no re-encoding). A `.ts` file is never saved: if the conversion fails, the download stops with an error. In the popup such a video appears as *Page video (HLS stream)* and is saved in the best quality. A separate audio track is saved as a second file. DRM-protected videos (Widevine, SAMPLE-AES) cannot be saved.
+- **Instagram Stories**: On `/stories/<user>/<id>/` the hover **Video** / **Post** buttons and the popup save the current story as a full-size photo or mp4 with sound (`<username>_story_<id>.<ext>`). On a highlight (`/stories/highlights/<id>/`) the whole highlight is loaded.
 - **Instagram Full Post Mode**: In the popup, selected posts and reels from a feed or profile grid are expanded into all their original photos and mp4 videos. Downloading runs inside the Instagram tab with a progress toast, so the popup can be closed.
 - **Context Menu**: Right click on an image → *Download photo*; when a transparent layer covers the photo (Instagram, galleries) → *Download photo under cursor*.
 - **Smart File Names**: `Downloads/Photos/<site>/<name>`, Instagram files as `<username>_<shortcode>[_<slide>].<ext>`, duplicates are renamed automatically.
@@ -78,7 +80,7 @@ You can also hover a photo or video on the page and use the buttons in its top r
 ## How Instagram videos are downloaded
 
 The `<video>` element on Instagram plays a `blob:` stream assembled from separate video and audio chunks, so it cannot be saved directly.
-The extension reads the post code (`/p/<code>/`, `/reel/<code>/`) and requests the post info from Instagram's web API (`/api/v1/media/<id>/info/`) with your session, then downloads the largest `video_versions` / `image_versions2` file — a single mp4 with sound.
+The extension reads the post code (`/p/<code>/`, `/reel/<code>/`, the story id from `/stories/<user>/<id>/`) and requests the post info from Instagram's web API (`/api/v1/media/<id>/info/`, for highlights `/api/v1/feed/reels_media/`) with your session, then downloads the largest `video_versions` / `image_versions2` file — a single mp4 with sound.
 
 This is an internal Instagram API, it may change. Requests are made one by one with a short pause; if Instagram answers `429`, wait a few minutes.
 
@@ -94,6 +96,8 @@ Download only content you have the right to save; republishing other people's co
 | `common.js` | Options, file names |
 | `collect.js` | Page scanning, auto scan, live watcher (injected into the page) |
 | `instagram-api.js` | Instagram post resolver (shortcode → media URLs) |
+| `hls.js` | HLS downloader (m3u8 playlists → one video file) |
+| `vendor/mux.min.js` | mux.js 7.1.0 (Apache-2.0), MPEG-TS → MP4, injected only when needed |
 | `hover.js` | Download buttons on photos and videos (all sites), Instagram bulk post download |
 | `popup.html`, `popup.css`, `popup.js` | Popup UI |
 | `icons/` | Extension icons |

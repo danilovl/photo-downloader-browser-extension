@@ -115,7 +115,16 @@ function collectPageImages(captureFrames = true) {
   const isInstagram = /(^|\.)instagram\.com$/.test(location.hostname);
 
   const shortcodeFrom = (value) => {
-    const match = String(value ?? '').match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]{5,})/);
+    const text = String(value ?? '');
+    const highlight = text.match(/\/stories\/highlights\/(\d+)/);
+    if (highlight) {
+      return `highlight_${highlight[1]}`;
+    }
+    const story = text.match(/\/stories\/[^/?#]+\/(\d{5,})/);
+    if (story) {
+      return `story_${story[1]}`;
+    }
+    const match = text.match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]{5,})/);
     return match ? match[1] : null;
   };
 

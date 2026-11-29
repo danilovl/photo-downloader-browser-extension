@@ -26,6 +26,8 @@ const TICK = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke
 const OPEN = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg>';
 
 const LIVE_INTERVAL = 1000;
+// The page video played from an HLS stream: one tile, downloaded inside the tab.
+const STREAM_URL = 'hls:page';
 const activePost = $('#active-post');
 let focusedShortcode = null;
 let focusedOnGroup = false;
@@ -94,7 +96,7 @@ function downloadItems() {
       continue;
     }
     if (image.kind === 'videofile') {
-      if (!image.shortcode) {
+      if (!image.shortcode && !image.url.startsWith(STREAM_URL)) {
         push(image.url, false, image.name ?? videoFileName(image.url));
       }
       continue;
@@ -148,7 +150,7 @@ async function sendPostsToTab(shortcodes, onlyVideos = false) {
   try {
     await api.tabs.sendMessage(tabId, message);
   } catch {
-    await api.scripting.executeScript({ target: { tabId }, files: ['common.js', 'instagram-api.js', 'hover.js'] });
+    await api.scripting.executeScript({ target: { tabId }, files: ['common.js', 'instagram-api.js', 'hls.js', 'hover.js'] });
     await api.tabs.sendMessage(tabId, message);
   }
 }
@@ -204,7 +206,7 @@ function updateState() {
 
   const fileCount = downloadItems().length;
   const postCount = selectedShortcodes().length;
-  const videoCount = selectedVideoShortcodes().length;
+  const videoCount = selectedVideoShortcodes().length + (selected.has(STREAM_URL) ? 1 : 0);
   counter.textContent = selected.size > 0 ? `${selected.size} of ${visible.length} selected` : `${visible.length} found`;
   selectAll.checked = visible.length > 0 && selected.size === visible.length;
   selectAll.indeterminate = selected.size > 0 && selected.size < visible.length;
@@ -272,8 +274,11 @@ function createTile(image) {
   open.replaceChildren(svgNode(OPEN));
   open.addEventListener('click', (event) => {
     event.stopPropagation();
-    if (image.url.startsWith('ig-video:')) {
-      api.tabs.create({ url: `https://www.instagram.com/reel/${image.shortcode}/` });
+    if (image.url === STREAM_URL) {
+      return;
+    } else if (image.url.startsWith('ig-video:')) {
+      const code = image.shortcode;
+      api.tabs.create({ url: /^(story|highlight)_/.test(code) ? (instagramCodeUrl(code) ?? pageUrl) : `https://www.instagram.com/reel/${code}/` });
     } else if (!image.url.startsWith('data:')) {
       api.tabs.create({ url: image.url });
     }
@@ -307,6 +312,7 @@ function createTile(image) {
   }
   meta.append(badges);
 
+  open.hidden = image.url === STREAM_URL;
   tile.append(img, tick, open, meta);
 
   if (image.kind === 'videofile') {
@@ -315,7 +321,7 @@ function createTile(image) {
     play.replaceChildren(svgNode(PLAY));
     tile.append(play);
     image.measured = true;
-    sizeLabel.textContent = image.width > 0 ? `${image.width}×${image.height}` : (image.shortcode ? 'mp4 + sound' : '');
+    sizeLabel.textContent = image.width > 0 ? `${image.width}×${image.height}` : (image.shortcode ? 'mp4 + sound' : (image.url === STREAM_URL ? 'HLS stream' : ''));
   } else if (image.width > 0) {
     image.measured = true;
     sizeLabel.textContent = `${image.width}×${image.height}`;
@@ -413,9 +419,24 @@ async function resolveInstagramPost(shortcode) {
   return injection.result;
 }
 
+let streamCheck = 0;
+
+async function loadPageStream() {
+  if (imageByUrl.has(STREAM_URL) || Date.now() - streamCheck < 3000) {
+    return;
+  }
+  streamCheck = Date.now();
+  try {
+    const response = await api.tabs.sendMessage(tabId, { type: 'count-streams' });
+    if (response?.count > 0 && !imageByUrl.has(STREAM_URL)) {
+      addImages([{ url: STREAM_URL, preview: null, thumb: null, width: 0, height: 0, alt: 'Page video (HLS stream)', kind: 'videofile', shortcode: null }]);
+    }
+  } catch {
+  }
+}
+
 async function loadInstagramPost(url) {
-  const match = isInstagram ? String(url ?? '').match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]{5,})/) : null;
-  const shortcode = match ? match[1] : null;
+  const shortcode = isInstagram ? instagramCodeFrom(url) : null;
   if (!shortcode || resolvedShortcodes.has(shortcode)) {
     return;
   }
@@ -476,9 +497,7 @@ const CHEVRON_UP = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" 
 const STACK = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="13" height="13" rx="2"/><path d="M4 16V6a2 2 0 0 1 2-2h10"/></svg>';
 
 function currentShortcode() {
-  const match = isInstagram ? String(pageUrl ?? '').match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]{5,})/) : null;
-
-  return match ? match[1] : null;
+  return isInstagram ? instagramCodeFrom(pageUrl) : null;
 }
 
 function setGroupSelection(shortcode, value) {
@@ -578,7 +597,7 @@ function createGroup(shortcode, post) {
   open.className = 'icon-button small';
   open.title = 'Open the post';
   open.replaceChildren(svgNode(OPEN));
-  open.addEventListener('click', () => api.tabs.create({ url: `https://www.instagram.com/p/${shortcode}/` }));
+  open.addEventListener('click', () => api.tabs.create({ url: instagramCodeUrl(shortcode) ?? pageUrl }));
 
   const collapse = document.createElement('button');
   collapse.className = 'icon-button small';
@@ -795,6 +814,7 @@ async function pollPage() {
     focusCurrentPost();
     followPageScroll(injection.result.scrollRatio, added, injection.result.viewUrls);
     loadInstagramPost(pageUrl);
+    loadPageStream();
     liveBadge.classList.remove('off');
   } catch {
     liveBadge.classList.add('off');
@@ -931,6 +951,8 @@ async function scan(auto) {
     loader.hidden = true;
     addImages(result.images);
     loadInstagramPost(pageUrl);
+    streamCheck = 0;
+    loadPageStream();
   } catch (error) {
     loader.hidden = true;
     emptyText.textContent = `This page cannot be scanned (${error?.message ?? error}).`;
@@ -1176,6 +1198,15 @@ downloadButton.addEventListener('click', async () => {
       results.push(`${videoShortcodes.length} videos → progress on the page`);
     } catch (error) {
       results.push(`videos failed: ${error?.message ?? error}`);
+    }
+  }
+
+  if (selected.has(STREAM_URL)) {
+    try {
+      await api.tabs.sendMessage(tabId, { type: 'download-stream' });
+      results.push('page video → progress on the page');
+    } catch (error) {
+      results.push(`page video failed: ${error?.message ?? error}`);
     }
   }
 

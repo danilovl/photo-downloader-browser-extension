@@ -86,6 +86,34 @@ function videoFileName(url) {
   }
 }
 
+// Instagram media code from a URL: a post shortcode (/p/, /reel/, /tv/), "story_<pk>" for
+// /stories/<user>/<pk>/ or "highlight_<id>" for /stories/highlights/<id>/.
+function instagramCodeFrom(value) {
+  const text = String(value ?? '');
+  const highlight = text.match(/\/stories\/highlights\/(\d+)/);
+  if (highlight) {
+    return `highlight_${highlight[1]}`;
+  }
+  const story = text.match(/\/stories\/[^/?#]+\/(\d{5,})/);
+  if (story) {
+    return `story_${story[1]}`;
+  }
+  const post = text.match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]{5,})/);
+
+  return post ? post[1] : null;
+}
+
+function instagramCodeUrl(code) {
+  if (code.startsWith('highlight_')) {
+    return `https://www.instagram.com/stories/highlights/${code.slice(10)}/`;
+  }
+  if (code.startsWith('story_')) {
+    return null;
+  }
+
+  return `https://www.instagram.com/p/${code}/`;
+}
+
 function svgNode(markup) {
   const source = markup.includes('xmlns=') ? markup : markup.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
   const parsed = new DOMParser().parseFromString(source, 'image/svg+xml');

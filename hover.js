@@ -251,8 +251,101 @@
     }
   };
 
+  // HLS playlists of this page: the ones the background saw in the network plus the ones in
+  // the resource timing buffer (also works when the page was loaded before the extension).
+  let knownStreams = 0;
+  const timingStreams = () => performance.getEntriesByType('resource')
+    .map((entry) => entry.name)
+    .filter((name) => /\.m3u8(\?|#|$)/i.test(name))
+    .reverse();
+
+  const pageStreams = async () => {
+    let fromNetwork = [];
+    try {
+      fromNetwork = (await runtime.sendMessage({ type: 'get-streams' }))?.streams ?? [];
+    } catch {
+    }
+    const urls = [...new Set([...fromNetwork, ...timingStreams()])];
+    knownStreams = urls.length;
+
+    return urls;
+  };
+
+  const hasStreams = () => knownStreams > 0 || timingStreams().length > 0;
+
+  // A <video> that plays a blob: MediaSource stream which we may save from its HLS playlist.
+  const isStreamVideo = (target) => target.kind === 'video' && !directVideoUrl(target.element) && !target.shortcode && hasStreams();
+
+  const fileTitle = () => (document.title || siteHost || 'video').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim().slice(0, 100) || 'video';
+
+  const saveBlob = async (blob, name) => {
+    // Firefox passes a Blob through messaging, so the file can use the downloads API (and its folder).
+    if (globalThis.browser?.runtime) {
+      const response = await runtime.sendMessage({ type: 'download-blob', blob, name, pageUrl: location.href }).catch(() => null);
+      if (response?.ok) {
+        return;
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    shadow.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10 * 60 * 1000);
+  };
+
+  let streamBusy = false;
+
+  const downloadStream = async (variant) => {
+    if (streamBusy) {
+      showToast('Video', 'Another video is still downloading', 0, true);
+      return;
+    }
+    streamBusy = true;
+    const quality = variant.height ? `_${variant.height}p` : '';
+    const name = fileTitle();
+
+    try {
+      showToast(`Video ${photoDownloaderHls.label(variant)}`, 'Loading the playlist…', 0);
+      const tracks = await photoDownloaderHls.download(variant, (done, total) => {
+        if (total > 0) {
+          showToast(`Video ${photoDownloaderHls.label(variant)}`, `${done} / ${total} parts`, done / total);
+        }
+      }, (stage) => showToast(`Video ${photoDownloaderHls.label(variant)}`, stage, 1));
+      for (const track of tracks) {
+        const suffix = track.kind === 'audio' ? '_audio' : '';
+        await saveBlob(track.blob, `${name}${quality}${suffix}.${track.extension}`);
+      }
+      const size = tracks.reduce((sum, track) => sum + track.blob.size, 0);
+      const live = tracks.some((track) => track.live) ? ' · live: only the loaded part' : '';
+      const audio = tracks.length > 1 ? ' · audio is a separate file' : '';
+      showToast('Video saved', `${(size / 1048576).toFixed(1)} MB${audio}${live}`, 1, true);
+    } catch (error) {
+      showToast('Video failed', String(error?.message ?? error), 1, true);
+    } finally {
+      streamBusy = false;
+    }
+  };
+
   const host = document.createElement('div');
+  // Inline !important beats any page stylesheet: a page rule like "div { transform: ... }" or
+  // "* { will-change: transform }" on the host would make the fixed bar relative to the host.
+  host.style.cssText = [
+    'all: initial', 'display: block', 'position: fixed', 'top: 0', 'left: 0', 'width: 0', 'height: 0',
+    'margin: 0', 'padding: 0', 'border: 0', 'overflow: visible', 'transform: none', 'translate: none',
+    'scale: none', 'rotate: none', 'filter: none', 'backdrop-filter: none', 'perspective: none',
+    'contain: none', 'will-change: auto', 'zoom: 1', 'z-index: 2147483647', 'pointer-events: auto'
+  ].map((rule) => `${rule} !important`).join('; ');
   const shadow = host.attachShadow({ mode: 'closed' });
+
+  // Frameworks sometimes rebuild the whole document: keep the bar attached.
+  const ensureHost = () => {
+    if (!host.isConnected) {
+      document.documentElement.append(host);
+    }
+  };
   const style = document.createElement('style');
   style.textContent = `
       :host { all: initial; }
@@ -288,6 +381,9 @@
       button.error { background: #dc2626; border-color: #dc2626; }
       button.busy { pointer-events: none; opacity: .85; }
       button[hidden] { display: none; }
+      .bar.compact { gap: 4px; }
+      .bar.compact button { width: 32px; padding: 0; justify-content: center; }
+      .bar.compact button > span:not(.spinner) { display: none; }
       .spinner {
         width: 12px;
         height: 12px;
@@ -317,6 +413,22 @@
       .toast small { display: block; color: rgba(255, 255, 255, .65); font-weight: 400; }
       .toast-bar { height: 3px; margin-top: 6px; border-radius: 3px; background: rgba(255, 255, 255, .15); overflow: hidden; }
       .toast-bar div { height: 100%; width: 0; background: linear-gradient(90deg, #7c3aed, #db2777, #f59e0b); transition: width .3s; }
+      .menu {
+        position: fixed;
+        z-index: 2147483647;
+        display: none;
+        flex-direction: column;
+        gap: 4px;
+        padding: 6px;
+        border-radius: 14px;
+        background: rgba(20, 20, 24, .85);
+        backdrop-filter: blur(10px);
+        font: 600 12px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, .35);
+      }
+      .menu.visible { display: flex; }
+      .menu button { justify-content: flex-start; box-shadow: none; }
+      .probe { position: fixed; top: 0; left: 0; width: 100px; height: 100px; visibility: hidden; pointer-events: none; }
       @keyframes appear { from { opacity: 0; transform: translateY(-4px); } }
       @keyframes spin { to { transform: rotate(360deg); } }
   `;
@@ -369,7 +481,68 @@
   toastBody.append(toastTitle, toastText, toastBar);
   toast.append(toastSpinner, toastBody);
 
-  shadow.append(style, bar, toast);
+  const menu = document.createElement('div');
+  menu.className = 'menu';
+
+  const hideMenu = () => {
+    menu.classList.remove('visible');
+    menu.replaceChildren();
+  };
+
+  const showMenu = (variants) => {
+    menu.replaceChildren(...variants.map((variant) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      setIconLabel(item, ICON_VIDEO, photoDownloaderHls.label(variant));
+      item.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        hideMenu();
+        downloadStream(variant);
+      });
+      return item;
+    }));
+    menu.classList.add('visible');
+    placeMenu();
+  };
+
+  // Our coordinate system can differ from the viewport: "zoom" on <html> or <body>, a scale
+  // transform or a containing block on an ancestor. This invisible 100×100 box at (0, 0)
+  // shows where our origin really is on screen and how large one of our pixels is.
+  const probe = document.createElement('div');
+  probe.className = 'probe';
+
+  const frameOfReference = () => {
+    const rect = probe.getBoundingClientRect();
+
+    return { x: rect.left, y: rect.top, scaleX: rect.width / 100 || 1, scaleY: rect.height / 100 || 1 };
+  };
+
+  // Puts the element's top left corner at viewport point (x, y), then measures it and
+  // corrects the rest of the difference (self check).
+  const moveTo = (element, x, y) => {
+    const frame = frameOfReference();
+    let left = (x - frame.x) / frame.scaleX;
+    let top = (y - frame.y) / frame.scaleY;
+    element.style.left = `${left}px`;
+    element.style.top = `${top}px`;
+
+    const actual = element.getBoundingClientRect();
+    if (Math.abs(actual.left - x) > 1 || Math.abs(actual.top - y) > 1) {
+      left += (x - actual.left) / frame.scaleX;
+      top += (y - actual.top) / frame.scaleY;
+      element.style.left = `${left}px`;
+      element.style.top = `${top}px`;
+    }
+  };
+
+  const placeMenu = () => {
+    const barRect = bar.getBoundingClientRect();
+    const width = menu.getBoundingClientRect().width;
+    moveTo(menu, Math.max(4, Math.min(barRect.right - width, window.innerWidth - width - 4)), barRect.bottom + 6);
+  };
+
+  shadow.append(style, probe, bar, menu, toast);
 
   let current = null;
   let frame = 0;
@@ -433,6 +606,22 @@
       return;
     }
 
+    if (action === 'video' && isStreamVideo(target)) {
+      setButtonState(button, 'busy');
+      try {
+        const variants = await photoDownloaderHls.findVariants(await pageStreams());
+        setButtonState(button, 'done', variants.length > 1 ? 'Quality' : 'Started');
+        if (variants.length > 1) {
+          showMenu(variants);
+        } else {
+          downloadStream(variants[0]);
+        }
+      } catch (error) {
+        setButtonState(button, 'error', String(error?.message ?? error));
+      }
+      return;
+    }
+
     if (action === 'video' || action === 'post') {
       setButtonState(button, 'busy');
       try {
@@ -493,20 +682,53 @@
     }
     current = null;
     bar.classList.remove('visible');
+    hideMenu();
   };
 
-  // The part of the element that is actually on screen: the element rect clipped by
-  // every ancestor with overflow other than "visible" (Instagram videos are often larger
-  // than their clipping container) and by the viewport.
+  // Makes an element the containing block of its absolute and fixed descendants.
+  const createsContainingBlock = (style) => style.transform !== 'none'
+    || style.perspective !== 'none'
+    || style.filter !== 'none'
+    || (style.backdropFilter ?? 'none') !== 'none'
+    || (style.translate ?? 'none') !== 'none'
+    || (style.scale ?? 'none') !== 'none'
+    || (style.rotate ?? 'none') !== 'none'
+    || /paint|layout|strict|content/.test(style.contain ?? '')
+    || /transform|perspective|filter/.test(style.willChange ?? '');
+
+  const containsPoint = (rect, point) => point.x >= rect.left - 2 && point.x <= rect.right + 2
+    && point.y >= rect.top - 2 && point.y <= rect.bottom + 2;
+
+  // The part of the element that is actually on screen: the element rect clipped by the
+  // viewport and by the ancestors that really clip it (Instagram videos are often larger
+  // than their clipping container). Following CSS, an ancestor with overflow clips only when
+  // it is in the containing block chain: an absolute element (a trailer laid over a thumbnail)
+  // is not clipped by wrappers between it and its positioned ancestor, a fixed one by almost
+  // nothing, and overflow does not apply to inline elements at all.
   const visibleRect = (element) => {
     const rect = element.getBoundingClientRect();
-    let top = Math.max(rect.top, 0);
-    let left = Math.max(rect.left, 0);
-    let bottom = Math.min(rect.bottom, window.innerHeight);
-    let right = Math.min(rect.right, window.innerWidth);
+    const viewport = {
+      top: Math.max(rect.top, 0),
+      left: Math.max(rect.left, 0),
+      bottom: Math.min(rect.bottom, window.innerHeight),
+      right: Math.min(rect.right, window.innerWidth)
+    };
+    let { top, left, bottom, right } = viewport;
+    let position = getComputedStyle(element).position;
 
     for (let node = element.parentElement; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
       const style = getComputedStyle(node);
+      const isContainingBlock = position === 'fixed'
+        ? createsContainingBlock(style)
+        : position === 'absolute' ? style.position !== 'static' || createsContainingBlock(style) : true;
+      if (!isContainingBlock) {
+        continue;
+      }
+      position = style.position;
+
+      if (style.display === 'inline' || style.display === 'contents') {
+        continue;
+      }
       const clipsX = style.overflowX !== 'visible';
       const clipsY = style.overflowY !== 'visible';
       if (!clipsX && !clipsY) {
@@ -523,7 +745,14 @@
       }
     }
 
-    return { top, left, bottom, right, width: right - left, height: bottom - top };
+    let result = { top, left, bottom, right };
+    // Self check: the cursor is over this element, so its visible part must contain the cursor.
+    // If the clipping says otherwise, the clipping is wrong: use the element itself.
+    if (pointer && containsPoint(rect, pointer) && !containsPoint(result, pointer)) {
+      result = viewport;
+    }
+
+    return { ...result, width: result.right - result.left, height: result.bottom - result.top };
   };
 
   const place = (x, y) => {
@@ -540,7 +769,8 @@
       current = target;
       registerVideo(target);
       const isVideo = target.kind === 'video';
-      const canVideo = isVideo ? Boolean(directVideoUrl(target.element) || target.shortcode) : target.kind === 'reel-cover' && Boolean(target.shortcode);
+      const canVideo = isVideo ? Boolean(directVideoUrl(target.element) || target.shortcode || isStreamVideo(target)) : target.kind === 'reel-cover' && Boolean(target.shortcode);
+      hideMenu();
       buttons.video.hidden = !canVideo;
       buttons.photo.hidden = target.kind !== 'photo';
       buttons.post.hidden = !target.shortcode || target.kind !== 'photo';
@@ -553,10 +783,98 @@
       hide();
       return;
     }
+    ensureHost();
     bar.classList.add('visible');
-    const left = Math.max(rect.left + 12, rect.right - bar.offsetWidth - 12);
-    bar.style.top = `${rect.top + 12}px`;
-    bar.style.left = `${Math.max(0, Math.min(left, window.innerWidth - bar.offsetWidth - 4))}px`;
+    positionBar(rect);
+    follow();
+  };
+
+  // Top right corner of the visible part of the element. When the full bar is wider than
+  // the element (small thumbnails, trailers), show icons only so it does not stick out.
+  let compactFor = null;
+  const positionBar = (rect) => {
+    const key = `${Math.round(rect.width)}|${[...bar.children].map((button) => (button.hidden ? 0 : 1)).join('')}`;
+    if (compactFor !== key) {
+      compactFor = key;
+      bar.classList.remove('compact');
+      bar.classList.toggle('compact', bar.getBoundingClientRect().width > rect.width - 16);
+    }
+    const margin = bar.classList.contains('compact') ? 6 : 12;
+    // Real size on screen, not CSS pixels: they differ when the page is zoomed.
+    const width = bar.getBoundingClientRect().width;
+    const left = Math.max(rect.left + margin, rect.right - width - margin);
+    moveTo(bar, Math.max(0, Math.min(left, window.innerWidth - width - 4)), rect.top + margin);
+    if (menu.classList.contains('visible')) {
+      placeMenu();
+    }
+  };
+
+  // Media can move without any mouse event: sliders, story transitions, CSS animations.
+  // While the bar is shown, check every frame where the element is now and every few frames
+  // which element is really under the cursor.
+  let pointer = null;
+  let following = 0;
+  let followFrames = 0;
+  const follow = () => {
+    if (following) {
+      return;
+    }
+    const step = () => {
+      following = 0;
+      if (!current || !bar.classList.contains('visible') || !pointer) {
+        return;
+      }
+      followFrames++;
+      const busy = Boolean(bar.querySelector('.busy')) || menu.classList.contains('visible');
+      ensureHost();
+
+      // React / Vue re-rendered the media, a trailer replaced the cover or something slid
+      // under the cursor: find the element under the cursor again.
+      const lost = !current.element.isConnected;
+      if (!busy && (lost || followFrames % 6 === 0)) {
+        place(pointer.x, pointer.y);
+        if (!bar.classList.contains('visible')) {
+          recheck();
+        }
+        return;
+      }
+
+      if (!lost) {
+        const rect = visibleRect(current.element);
+        if (rect.width > 0 && rect.height > 0) {
+          positionBar(rect);
+        } else if (!busy) {
+          hide();
+          recheck();
+          return;
+        }
+      }
+      following = requestAnimationFrame(step);
+    };
+    following = requestAnimationFrame(step);
+  };
+
+  // After the bar disappeared because its element was replaced or briefly had no size
+  // (framework re-render, transition), look under the cursor again for about half a second.
+  let rechecking = 0;
+  const recheck = () => {
+    if (rechecking) {
+      return;
+    }
+    let frames = 0;
+    const tick = () => {
+      rechecking = 0;
+      if (!pointer || !hoverEnabled() || bar.classList.contains('visible') || ++frames > 30) {
+        return;
+      }
+      if (frames % 3 === 0) {
+        place(pointer.x, pointer.y);
+      }
+      if (!bar.classList.contains('visible')) {
+        rechecking = requestAnimationFrame(tick);
+      }
+    };
+    rechecking = requestAnimationFrame(tick);
   };
 
   // All URLs the popup may know this media by, so it can find the matching tile.
@@ -614,6 +932,7 @@
     if (event.composedPath().includes(host)) {
       return;
     }
+    pointer = { x: event.clientX, y: event.clientY };
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
       if (hoverEnabled()) {
@@ -629,7 +948,10 @@
     });
   }, { passive: true });
 
-  document.addEventListener('mouseleave', () => reportHover(null));
+  document.addEventListener('mouseleave', () => {
+    pointer = null;
+    reportHover(null);
+  });
 
   document.addEventListener('scroll', () => hide(), { passive: true, capture: true });
 
@@ -671,9 +993,29 @@
     showToast('Instagram: done', `${files} files saved${failedText}`, 1, true);
   };
 
-  runtime.onMessage.addListener((message) => {
+  runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.type === 'download-posts' && Array.isArray(message.shortcodes)) {
       downloadPosts(message.shortcodes, Boolean(message.onlyVideos));
+    }
+    if (message?.type === 'stream-found') {
+      knownStreams++;
+      if (current?.kind === 'video' && !bar.querySelector('.busy') && !menu.classList.contains('visible')) {
+        current = null;
+        if (pointer && hoverEnabled()) {
+          place(pointer.x, pointer.y);
+        }
+      }
+    }
+    if (message?.type === 'count-streams') {
+      pageStreams().then((urls) => sendResponse({ count: urls.length }));
+      return true;
+    }
+    // From the popup: the best quality, progress in the page toast.
+    if (message?.type === 'download-stream') {
+      pageStreams()
+        .then((urls) => photoDownloaderHls.findVariants(urls))
+        .then((variants) => downloadStream(variants[0]))
+        .catch((error) => showToast('Video failed', String(error?.message ?? error), 1, true));
     }
     return false;
   });
@@ -691,5 +1033,5 @@
     options = loaded;
   });
 
-  document.documentElement.append(host);
+  ensureHost();
 })();

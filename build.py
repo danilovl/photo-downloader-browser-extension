@@ -10,12 +10,14 @@ FILES = [
     'background.js',
     'collect.js',
     'common.js',
+    'hls.js',
     'hover.js',
     'instagram-api.js',
     'popup.css',
     'popup.html',
     'popup.js',
     'icons',
+    'vendor',
 ]
 
 
