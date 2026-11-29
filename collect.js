@@ -130,6 +130,29 @@ function collectPageImages(captureFrames = true) {
     return link ? shortcodeFrom(link.href) : pageShortcode;
   };
 
+  // Skip media that is not really on the page: display:none, visibility:hidden or opacity 0
+  // (hidden tabs, sections and templates of the site).
+  const isRendered = (element) => {
+    if (typeof element.checkVisibility === 'function') {
+      return element.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    }
+
+    return element.getClientRects().length > 0 && getComputedStyle(element).visibility !== 'hidden';
+  };
+
+  const reelShortcodeFor = (img) => {
+    if (!isInstagram) {
+      return null;
+    }
+    const link = img.closest('a[href*="/reel/"], a[href*="/tv/"]');
+
+    return link ? shortcodeFrom(link.href) : null;
+  };
+
+  const addVideo = (url, thumb, width, height, alt, shortcode) => {
+    photoDownloaderMerge(found, { url, preview: null, thumb, width, height, alt, kind: 'videofile', shortcode });
+  };
+
   const add = (original, preview = null, width = 0, height = 0, alt = '', kind = 'photo', shortcode = null) => {
     const url = toAbsolute(original);
     if (!url) {
@@ -142,9 +165,42 @@ function collectPageImages(captureFrames = true) {
     }
 
     photoDownloaderMerge(found, { url, preview: previewUrl, width, height, alt, kind, shortcode });
+
+    return url;
+  };
+
+  // Media that is on screen right now (at least a third of it visible), in reading order:
+  // the popup keeps exactly these photos visible in its grid.
+  const inView = [];
+  const noteAnchor = (element, url) => {
+    if (!url) {
+      return;
+    }
+    const rect = element.getBoundingClientRect();
+    if (rect.width < 100 || rect.height < 100) {
+      return;
+    }
+    const visibleHeight = Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0);
+    const visibleWidth = Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0);
+    if (visibleHeight < rect.height / 3 || visibleWidth < rect.width / 3) {
+      return;
+    }
+    inView.push({ url, top: rect.top, left: rect.left });
   };
 
   document.querySelectorAll('img').forEach((img) => {
+    if (!isRendered(img)) {
+      return;
+    }
+
+    // An Instagram reel tile is one video: add it here, in grid order, with the image as its cover.
+    const reelShortcode = reelShortcodeFor(img);
+    if (reelShortcode) {
+      addVideo(`ig-video:${reelShortcode}`, toAbsolute(img.currentSrc || img.src), 0, 0, 'Instagram reel', reelShortcode);
+      noteAnchor(img, `ig-video:${reelShortcode}`);
+      return;
+    }
+
     let current = toAbsolute(img.currentSrc || img.src);
     if (!current || current.startsWith('data:')) {
       const lazy = lazyAttributes.map((attribute) => img.getAttribute(attribute)).find(Boolean);
@@ -189,7 +245,7 @@ function collectPageImages(captureFrames = true) {
       height = 0;
     }
 
-    add(original, preview, width, height, img.alt, isVideoCover(img) ? 'video' : 'photo', shortcodeFor(img));
+    noteAnchor(img, add(original, preview, width, height, img.alt, isVideoCover(img) ? 'video' : 'photo', shortcodeFor(img)));
   });
 
   document.querySelectorAll('a[href]').forEach((link) => {
@@ -203,6 +259,9 @@ function collectPageImages(captureFrames = true) {
   });
 
   document.querySelectorAll('video[poster]').forEach((video) => {
+    if (!isRendered(video)) {
+      return;
+    }
     add(video.poster, null, 0, 0, 'Video cover', 'video', shortcodeFor(video));
   });
 
@@ -221,17 +280,17 @@ function collectPageImages(captureFrames = true) {
     return null;
   };
 
-  const addVideo = (url, thumb, width, height, alt, shortcode) => {
-    photoDownloaderMerge(found, { url, preview: null, thumb, width, height, alt, kind: 'videofile', shortcode });
-  };
-
   document.querySelectorAll('video').forEach((video) => {
+    if (!isRendered(video)) {
+      return;
+    }
     const sources = [video.currentSrc, video.src, video.querySelector('source[src]')?.src];
     const direct = sources.map(toAbsolute).find((value) => value && /^https?:/i.test(value));
     const shortcode = shortcodeFor(video);
 
     if (direct) {
       addVideo(direct, coverNear(video), video.videoWidth, video.videoHeight, 'Video', null);
+      noteAnchor(video, direct);
     } else if (shortcode) {
       addVideo(`ig-video:${shortcode}`, coverNear(video), video.videoWidth, video.videoHeight, 'Instagram video', shortcode);
     }
@@ -248,6 +307,9 @@ function collectPageImages(captureFrames = true) {
         return;
       }
       const img = link.querySelector('img');
+      if (img && !isRendered(img)) {
+        return;
+      }
       addVideo(`ig-video:${shortcode}`, img ? toAbsolute(img.currentSrc || img.src) : null, 0, 0, 'Instagram reel', shortcode);
     });
   }
@@ -265,14 +327,14 @@ function collectPageImages(captureFrames = true) {
   const limit = Math.min(elements.length, 6000);
   for (let index = 0; index < limit; index++) {
     const background = getComputedStyle(elements[index]).backgroundImage;
-    if (background && background !== 'none') {
+    if (background && background !== 'none' && isRendered(elements[index])) {
       for (const match of background.matchAll(/url\(["']?(.*?)["']?\)/g)) {
         add(match[1]);
       }
     }
   }
 
-  return { pageUrl: location.href, title: document.title, images: photoDownloaderFinish(found) };
+  return { pageUrl: location.href, title: document.title, images: photoDownloaderFinish(found), viewUrls: inView.sort((first, second) => (Math.round(first.top / 20) - Math.round(second.top / 20)) || (first.left - second.left)).map((item) => item.url) };
 }
 
 async function autoScanPage(maxSteps = 100) {

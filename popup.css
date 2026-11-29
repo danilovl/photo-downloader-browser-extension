@@ -220,6 +220,14 @@ button:disabled { cursor: default; }
 }
 .tile:hover { transform: translateY(-1px); }
 .tile.selected { outline-color: var(--accent); }
+.tile.hovered {
+  outline-color: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, .35);
+  transform: translateY(-1px);
+  z-index: 1;
+}
+.tile.hovered img { transform: scale(1.05); }
+.tile.selected.hovered img { transform: scale(.94); }
 
 .tile img {
   width: 100%;

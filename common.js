@@ -11,6 +11,7 @@ const DEFAULT_OPTIONS = {
   windowWidth: 1100,
   windowHeight: 820,
   hoverButton: 'all',
+  highlightInGrid: true,
   hoverDisabledSites: []
 };
 

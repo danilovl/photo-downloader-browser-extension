@@ -136,10 +136,78 @@
     }
   };
 
+  const DIALOG_SELECTOR = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+
+  const hasOpaqueBackground = (style) => {
+    if (style.backgroundImage && style.backgroundImage !== 'none') {
+      return true;
+    }
+    if (style.backdropFilter && style.backdropFilter !== 'none') {
+      return true;
+    }
+    const match = style.backgroundColor.match(/rgba?\(([^)]+)\)/);
+    if (!match) {
+      return false;
+    }
+    const parts = match[1].split(/[\s,/]+/).filter(Boolean);
+    const alpha = parts.length > 3 ? parseFloat(parts[3]) : 1;
+
+    return alpha >= 0.3;
+  };
+
+  // A layer that hides everything below it: a lightbox backdrop or a full-screen overlay.
+  const isOccluder = (element) => {
+    if (element === document.body || element === document.documentElement) {
+      return false;
+    }
+    const rect = element.getBoundingClientRect();
+    const coversViewport = rect.width >= window.innerWidth * 0.8 && rect.height >= window.innerHeight * 0.8;
+    if (!coversViewport) {
+      return false;
+    }
+    const style = getComputedStyle(element);
+
+    return parseFloat(style.opacity) > 0.05 && hasOpaqueBackground(style);
+  };
+
+  const isVisible = (element) => {
+    for (let node = element; node && node !== document.documentElement; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (parseFloat(style.opacity) < 0.05 || style.visibility === 'hidden') {
+        return false;
+      }
+    }
+
+    return true;
+  };
+
+  // Only the elements really visible at the point: stop at the first overlay and,
+  // when a modal is open on top, ignore everything outside of it.
+  const visibleStackAt = (x, y) => {
+    const all = document.elementsFromPoint(x, y).filter((element) => !host.contains(element) && element !== host);
+    const dialog = all[0]?.closest(DIALOG_SELECTOR) ?? null;
+    const stack = [];
+
+    for (const element of all) {
+      if (dialog && !dialog.contains(element)) {
+        break;
+      }
+      stack.push(element);
+      if (isOccluder(element)) {
+        break;
+      }
+    }
+
+    return stack;
+  };
+
   const targetAt = (x, y) => {
-    const elements = document.elementsFromPoint(x, y);
+    const elements = visibleStackAt(x, y);
 
     for (const element of elements) {
+      if ((element.tagName === 'VIDEO' || element.tagName === 'IMG') && !isVisible(element)) {
+        continue;
+      }
       if (element.tagName === 'VIDEO' && isLarge(element)) {
         return { kind: 'video', element, shortcode: shortcodeFor(element) };
       }
@@ -427,6 +495,37 @@
     bar.classList.remove('visible');
   };
 
+  // The part of the element that is actually on screen: the element rect clipped by
+  // every ancestor with overflow other than "visible" (Instagram videos are often larger
+  // than their clipping container) and by the viewport.
+  const visibleRect = (element) => {
+    const rect = element.getBoundingClientRect();
+    let top = Math.max(rect.top, 0);
+    let left = Math.max(rect.left, 0);
+    let bottom = Math.min(rect.bottom, window.innerHeight);
+    let right = Math.min(rect.right, window.innerWidth);
+
+    for (let node = element.parentElement; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      const clipsX = style.overflowX !== 'visible';
+      const clipsY = style.overflowY !== 'visible';
+      if (!clipsX && !clipsY) {
+        continue;
+      }
+      const clip = node.getBoundingClientRect();
+      if (clipsX) {
+        left = Math.max(left, clip.left);
+        right = Math.min(right, clip.right);
+      }
+      if (clipsY) {
+        top = Math.max(top, clip.top);
+        bottom = Math.min(bottom, clip.bottom);
+      }
+    }
+
+    return { top, left, bottom, right, width: right - left, height: bottom - top };
+  };
+
   const place = (x, y) => {
     const target = targetAt(x, y);
     if (!target) {
@@ -449,10 +548,66 @@
       buttons.frame.hidden = !isVideo;
     }
 
-    const rect = target.element.getBoundingClientRect();
+    const rect = visibleRect(target.element);
+    if (rect.width <= 0 || rect.height <= 0) {
+      hide();
+      return;
+    }
     bar.classList.add('visible');
-    bar.style.top = `${Math.max(rect.top, 0) + 12}px`;
-    bar.style.left = `${Math.max(rect.left + 12, rect.right - bar.offsetWidth - 12)}px`;
+    const left = Math.max(rect.left + 12, rect.right - bar.offsetWidth - 12);
+    bar.style.top = `${rect.top + 12}px`;
+    bar.style.left = `${Math.max(0, Math.min(left, window.innerWidth - bar.offsetWidth - 4))}px`;
+  };
+
+  // All URLs the popup may know this media by, so it can find the matching tile.
+  const candidateUrls = (target) => {
+    const urls = new Set();
+    const add = (value) => {
+      const url = toAbsolute(value);
+      if (url && !url.startsWith('data:')) {
+        urls.add(url);
+      }
+    };
+    const { element } = target;
+
+    if (target.url) {
+      add(target.url);
+    }
+    if (element.tagName === 'IMG') {
+      hiResAttributes.forEach((attribute) => add(element.getAttribute(attribute)));
+      add(element.currentSrc);
+      add(element.src);
+      const srcset = element.getAttribute('srcset') || element.getAttribute('data-srcset') || '';
+      srcset.split(/,\s+/).forEach((candidate) => add(candidate.trim().split(/\s+/)[0]));
+      const link = element.closest('a[href]');
+      if (link && imageLinkPattern.test(link.href)) {
+        add(link.href);
+      }
+    }
+    if (element.tagName === 'VIDEO') {
+      add(directVideoUrl(element));
+      add(element.poster);
+    }
+    if (target.shortcode && (target.kind === 'video' || target.kind === 'reel-cover')) {
+      urls.add(`ig-video:${target.shortcode}`);
+    }
+
+    return [...urls];
+  };
+
+  let highlighted = null;
+
+  const reportHover = (target) => {
+    const element = target?.element ?? null;
+    if (!options.highlightInGrid || element === highlighted) {
+      return;
+    }
+    highlighted = element;
+    const message = target
+      ? { type: 'hover-media', urls: candidateUrls(target), shortcode: target.shortcode ?? null }
+      : { type: 'hover-media', urls: [], shortcode: null };
+    // Nobody listens when the popup is closed: that is fine.
+    runtime.sendMessage(message)?.catch?.(() => {});
   };
 
   document.addEventListener('mousemove', (event) => {
@@ -463,14 +618,18 @@
     frame = requestAnimationFrame(() => {
       if (hoverEnabled()) {
         place(event.clientX, event.clientY);
+        reportHover(current);
         return;
       }
       const target = targetAt(event.clientX, event.clientY);
       if (target) {
         registerVideo(target);
       }
+      reportHover(target);
     });
   }, { passive: true });
+
+  document.addEventListener('mouseleave', () => reportHover(null));
 
   document.addEventListener('scroll', () => hide(), { passive: true, capture: true });
 

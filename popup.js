@@ -53,6 +53,7 @@ const hoverModeSelect = $('#hover-mode');
 const hoverSiteSwitch = $('#hover-site');
 const hoverSiteName = $('#hover-site-name');
 const hoverSiteRow = $('#hover-site-row');
+const highlightInGrid = $('#highlight-in-grid');
 
 let isInstagram = false;
 let siteHost = '';
@@ -337,13 +338,19 @@ function createTile(image) {
 function addImages(list) {
   const visible = visibleImages();
   const selectNew = visible.length > 0 && selected.size === visible.length;
-  const fragment = document.createDocumentFragment();
   let added = 0;
+  // New tiles go right after the previous already known photo of the page list,
+  // so the grid keeps the order of the page instead of appending at the end.
+  let anchor = null;
 
   for (const item of list) {
     const key = dedupeKey(item.url);
     const existing = imageByUrl.get(item.url) ?? imageByKey.get(key);
     if (existing) {
+      const existingTile = existing.tile?.isConnected ? existing.tile : tileFor(existing.url);
+      if (existingTile?.parentElement === grid) {
+        anchor = existingTile;
+      }
       existing.name = existing.name ?? item.name;
       existing.preview = existing.preview ?? item.preview;
       existing.thumb = existing.thumb ?? item.thumb;
@@ -357,14 +364,20 @@ function addImages(list) {
     images.push(image);
     imageByUrl.set(image.url, image);
     imageByKey.set(key, image);
-    fragment.append(createTile(image));
+    const tile = createTile(image);
+    image.tile = tile;
+    if (anchor) {
+      anchor.after(tile);
+    } else {
+      grid.append(tile);
+    }
+    anchor = tile;
     if (selectNew) {
       selected.add(image.url);
     }
     added++;
   }
 
-  grid.append(fragment);
   updateState();
 
   return added;
@@ -780,7 +793,7 @@ async function pollPage() {
     }
     layoutGroups();
     focusCurrentPost();
-    followPageScroll(injection.result.scrollRatio, added);
+    followPageScroll(injection.result.scrollRatio, added, injection.result.viewUrls);
     loadInstagramPost(pageUrl);
     liveBadge.classList.remove('off');
   } catch {
@@ -827,7 +840,34 @@ function focusCurrentPost() {
   focusedOnGroup = Boolean(group);
 }
 
-function followPageScroll(ratio, added) {
+function tileOfUrl(url) {
+  const image = imageByUrl.get(url) ?? imageByKey.get(dedupeKey(url));
+  if (!image) {
+    return null;
+  }
+  const candidates = [image.tile, tileFor(image.url), groups.get(image.group ?? image.shortcode)?.stack];
+
+  return candidates.find((element) => element?.isConnected && !element.hidden && element.getBoundingClientRect().height > 0) ?? null;
+}
+
+// Scroll position that puts the middle one of the photos visible on the page screen
+// in the center of the grid, or undefined when none of them is in the grid.
+function windowScrollTop(tiles) {
+  if (tiles.length === 0) {
+    return undefined;
+  }
+  const middle = tiles[Math.floor((tiles.length - 1) / 2)];
+  const scrollerRect = gridScroller.getBoundingClientRect();
+  const rect = middle.getBoundingClientRect();
+  const center = rect.top - scrollerRect.top + gridScroller.scrollTop + rect.height / 2;
+  const target = Math.max(0, center - gridScroller.clientHeight / 2);
+
+  // Already centered (within a quarter of a tile): do not move, so the grid does not shake.
+  return Math.abs(gridScroller.scrollTop - target) < rect.height / 4 ? null : target;
+}
+
+function followPageScroll(ratio, added, viewUrls = []) {
+  const tiles = [...new Set((viewUrls ?? []).map(tileOfUrl).filter(Boolean))];
   if (!options.followPage || typeof ratio !== 'number' || currentShortcode()) {
     return;
   }
@@ -840,12 +880,20 @@ function followPageScroll(ratio, added) {
     return;
   }
 
-  const target = ratio >= 0.98 || (added > 0 && ratio >= 0.9) ? scrollable : Math.round(scrollable * ratio);
+  let target = windowScrollTop(tiles);
+  if (target === null) {
+    return;
+  }
+  if (target === undefined) {
+    // Nothing of the page screen is known to the grid: fall back to the scroll ratio.
+    target = ratio >= 0.98 ? scrollable : Math.round(scrollable * ratio);
+  }
+  target = Math.min(scrollable, target);
   if (Math.abs(gridScroller.scrollTop - target) < 4) {
     return;
   }
 
-  programmaticScrollUntil = Date.now() + 800;
+  programmaticScrollUntil = Date.now() + 1200;
   gridScroller.scrollTo({ top: target, behavior: 'smooth' });
 }
 
@@ -924,9 +972,75 @@ async function autoScan() {
   }
 }
 
-api.runtime.onMessage.addListener((message) => {
+let hoveredTile = null;
+
+function clearHoveredTile() {
+  hoveredTile?.classList.remove('hovered');
+  hoveredTile = null;
+}
+
+function isShown(element) {
+  if (!element?.isConnected) {
+    return false;
+  }
+  const rect = element.getBoundingClientRect();
+  if (rect.width === 0 || rect.height === 0) {
+    return false;
+  }
+  const scroller = gridScroller.getBoundingClientRect();
+
+  return rect.bottom > scroller.top && rect.top < scroller.bottom;
+}
+
+// Only tiles that are on screen in the grid right now: the grid is never scrolled,
+// so a miss simply means no highlight.
+function hoveredTileFor(urls) {
+  const known = new Set(urls);
+  const matches = [];
+  for (const url of urls) {
+    const image = imageByUrl.get(url) ?? imageByKey.get(dedupeKey(url));
+    if (image) {
+      matches.push(image);
+    }
+  }
+  for (const image of images) {
+    if (known.has(image.preview) || known.has(image.thumb)) {
+      matches.push(image);
+    }
+  }
+
+  for (const image of matches) {
+    const tile = tileFor(image.url);
+    if (isShown(tile)) {
+      return tile;
+    }
+    const stack = groups.get(image.group ?? image.shortcode)?.stack;
+    if (isShown(stack)) {
+      return stack;
+    }
+  }
+
+  return null;
+}
+
+function highlightHovered(urls) {
+  const tile = options.highlightInGrid && urls?.length ? hoveredTileFor(urls) : null;
+  if (tile === hoveredTile) {
+    return;
+  }
+  clearHoveredTile();
+  if (tile) {
+    hoveredTile = tile;
+    tile.classList.add('hovered');
+  }
+}
+
+api.runtime.onMessage.addListener((message, sender) => {
   if (message?.type === 'scan-progress') {
     scanStatus.textContent = `Scrolling… step ${message.step}, ${message.count} photos found`;
+  }
+  if (message?.type === 'hover-media' && sender?.tab?.id === tabId) {
+    highlightHovered(message.urls);
   }
 });
 
@@ -1015,6 +1129,14 @@ gridScroller.addEventListener('scroll', () => {
   }
 }, { passive: true });
 
+highlightInGrid.addEventListener('change', async () => {
+  options.highlightInGrid = highlightInGrid.checked;
+  await saveOptions(options);
+  if (!options.highlightInGrid) {
+    clearHoveredTile();
+  }
+});
+
 followPage.addEventListener('change', async () => {
   options.followPage = followPage.checked;
   await saveOptions(options);
@@ -1090,6 +1212,7 @@ document.addEventListener('keydown', (event) => {
   setMode(options.mode);
   folderBySite.checked = options.folderBySite;
   followPage.checked = options.followPage;
+  highlightInGrid.checked = options.highlightInGrid;
   saveAs.checked = options.saveAs;
 
   openInSelect.value = options.openIn;
