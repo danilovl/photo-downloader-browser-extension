@@ -353,6 +353,122 @@
     setTimeout(() => URL.revokeObjectURL(url), 10 * 60 * 1000);
   };
 
+  const VIDEO_EXTENSIONS = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/ogg': 'ogv', 'video/quicktime': 'mov', 'video/x-matroska': 'mkv', 'video/x-m4v': 'm4v' };
+
+  // A readable file name: protected links end with a long token instead of a file name.
+  const directVideoName = (url, mime = '') => {
+    const name = videoName(url);
+    const extension = VIDEO_EXTENSIONS[mime.split(';')[0].trim().toLowerCase()];
+    const base = name.replace(/\.[a-z0-9]{2,5}$/i, '');
+    const readable = base.length <= 60 && /\.[a-z0-9]{2,5}$/i.test(name) ? base : fileTitle();
+
+    return `${readable}.${extension ?? (name.match(/\.([a-z0-9]{2,5})$/i)?.[1] || 'mp4')}`;
+  };
+
+  // Firefox: the content script fetch runs as the extension (no page Referer/Origin);
+  // content.fetch runs as the page, like the player itself.
+  const pageFetch = globalThis.content?.fetch ? globalThis.content.fetch.bind(globalThis.content) : fetch.bind(globalThis);
+  const VIDEO_CHUNK = 8 * 1024 * 1024;
+
+  // Downloads a video file in the page itself, so the requests carry the page cookies and
+  // Referer: protected links (tokens checked against the referrer/session) refuse the
+  // downloads API. The file is read in Range parts, as the player does, with progress.
+  // Returns false when the page may not read the file (cross-origin without CORS).
+  const downloadDirectInPage = async (url) => {
+    const part = async (from) => {
+      const response = await pageFetch(url, { credentials: 'include', headers: { Range: `bytes=${from}-${from + VIDEO_CHUNK - 1}` } });
+      if (!response.ok) {
+        throw new Error(`The server answered ${response.status}`);
+      }
+      const mime = response.headers.get('content-type') ?? '';
+      if (/^text\/html/i.test(mime)) {
+        throw new Error('The server returned a page instead of the video');
+      }
+
+      return { response, mime, data: new Uint8Array(await response.arrayBuffer()) };
+    };
+
+    let first;
+    try {
+      first = await part(0);
+    } catch (error) {
+      // A network/CORS failure (the page realm error is not instanceof TypeError here).
+      if (error?.name === 'TypeError') {
+        return false;
+      }
+      throw error;
+    }
+
+    const chunks = [first.data];
+    let received = first.data.length;
+    // 206 with "bytes 0-x/total": fetch the rest part by part; 200: the whole file came at once.
+    const total = first.response.status === 206 ? Number((first.response.headers.get('content-range') ?? '').split('/')[1]) || 0 : received;
+    const progress = () => {
+      const size = `${(received / 1048576).toFixed(1)} MB`;
+      showToast('Video', total ? `${size} / ${(total / 1048576).toFixed(1)} MB` : size, total ? received / total : 0);
+    };
+    progress();
+
+    while (total && received < total) {
+      let data = null;
+      for (let attempt = 0; attempt < 3 && !data; attempt++) {
+        try {
+          ({ data } = await part(received));
+        } catch (error) {
+          if (attempt === 2) {
+            throw error;
+          }
+        }
+      }
+      if (data.length === 0) {
+        break;
+      }
+      chunks.push(data);
+      received += data.length;
+      progress();
+    }
+
+    const blob = new Blob(chunks, { type: first.mime || 'video/mp4' });
+    await saveBlob(blob, directVideoName(first.response.url || url, first.mime));
+    showToast('Video saved', `${(blob.size / 1048576).toFixed(1)} MB`, 1, true);
+
+    return true;
+  };
+
+  // Progress of a video saved by the downloads API (sent by the background while it lasts).
+  let videoProgress = null;
+  const megabytes = (bytes) => `${(bytes / 1048576).toFixed(1)} MB`;
+
+  const showVideoProgress = ({ state, error, received = 0, total = 0 }) => {
+    if (state === 'complete') {
+      videoProgress = null;
+      showToast('Video saved', megabytes(total || received), 1, true);
+      return;
+    }
+    if (state === 'interrupted') {
+      videoProgress = null;
+      showToast('Video failed', `The download failed: ${error ?? 'interrupted'}`, 1, true);
+      return;
+    }
+    if (!videoProgress) {
+      videoProgress = { bytes: received, time: Date.now(), speed: 0 };
+    }
+    const now = Date.now();
+    if (now - videoProgress.time >= 1000) {
+      const speed = (received - videoProgress.bytes) / ((now - videoProgress.time) / 1000);
+      videoProgress.speed = videoProgress.speed ? videoProgress.speed * 0.6 + speed * 0.4 : speed;
+      videoProgress.bytes = received;
+      videoProgress.time = now;
+    }
+    const speed = videoProgress.speed > 0 ? ` · ${megabytes(videoProgress.speed)}/s` : '';
+    if (total > 0) {
+      const percent = Math.floor(received / total * 100);
+      showToast(`Video ${percent}%`, `${megabytes(received)} / ${megabytes(total)}${speed}`, received / total);
+    } else {
+      showToast('Video', `${megabytes(received)}${speed}`, null);
+    }
+  };
+
   let streamBusy = false;
 
   const downloadStream = async (variant) => {
@@ -476,6 +592,8 @@
       .toast small { display: block; color: rgba(255, 255, 255, .65); font-weight: 400; }
       .toast-bar { height: 3px; margin-top: 6px; border-radius: 3px; background: rgba(255, 255, 255, .15); overflow: hidden; }
       .toast-bar div { height: 100%; width: 0; background: linear-gradient(90deg, #7c3aed, #db2777, #f59e0b); transition: width .3s; }
+      .toast-bar.indeterminate div { width: 30% !important; transition: none; animation: toast-slide 1.2s linear infinite; }
+      @keyframes toast-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
       .menu {
         position: fixed;
         z-index: 2147483647;
@@ -645,7 +763,9 @@
     toastSpinner.style.display = finished ? 'none' : '';
     toastTitle.textContent = title;
     toastText.textContent = text;
-    toastProgress.style.width = `${Math.round(ratio * 100)}%`;
+    // ratio null: the size is unknown, the bar only shows that something is going on.
+    toastBar.classList.toggle('indeterminate', ratio === null && !finished);
+    toastProgress.style.width = `${Math.round((ratio ?? 0) * 100)}%`;
     if (finished) {
       toastTimer = setTimeout(() => toast.classList.remove('visible'), 4000);
     }
@@ -664,8 +784,42 @@
 
     if (action === 'video' && target.kind === 'video' && directVideoUrl(target.element)) {
       const url = directVideoUrl(target.element);
-      await sendDownload([{ url, preview: false, name: videoName(url) }]);
-      setButtonState(button, 'done');
+      if (streamBusy) {
+        showToast('Video', 'Another video is still downloading', 0, true);
+        return;
+      }
+      streamBusy = true;
+      setButtonState(button, 'busy');
+      showToast('Video', 'Starting the download…', 0);
+      try {
+        // 1. The downloads API with the page Referer, checked until the file really comes.
+        const direct = await runtime.sendMessage({ type: 'download-video', url, name: directVideoName(url), pageUrl: location.href })
+          .catch((error) => ({ ok: false, error: String(error?.message ?? error) }));
+        if (direct?.ok) {
+          videoProgress = { started: Date.now(), bytes: 0, time: Date.now(), speed: 0 };
+          showToast('Video', 'The download has started', null);
+          setButtonState(button, 'done', 'Started');
+          return;
+        }
+
+        // 2. The page itself downloads the file (its cookies, Referer and Origin).
+        let inPage = null;
+        try {
+          inPage = await downloadDirectInPage(url) ? null : 'the page may not read this file';
+        } catch (error) {
+          inPage = String(error?.message ?? error);
+        }
+        if (!inPage) {
+          setButtonState(button, 'done');
+          return;
+        }
+
+        const message = `${direct?.error ?? 'The download did not start'}; in page: ${inPage}`;
+        showToast('Video failed', message, 1, true);
+        setButtonState(button, 'error', message);
+      } finally {
+        streamBusy = false;
+      }
       return;
     }
 
@@ -1133,6 +1287,9 @@
   };
 
   runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message?.type === 'video-progress') {
+      showVideoProgress(message);
+    }
     if (message?.type === 'download-posts' && Array.isArray(message.shortcodes)) {
       downloadPosts(message.shortcodes, Boolean(message.onlyVideos));
     }

@@ -81,6 +81,171 @@ async function downloadImages(items, pageUrl) {
   return started;
 }
 
+// Waits until a download really receives data (or ends): downloads.download resolves as soon
+// as the download is created, even when the server then refuses it.
+async function watchDownload(id, timeout = 30000) {
+  const started = Date.now();
+
+  for (;;) {
+    const [item] = await api.downloads.search({ id });
+    if (!item) {
+      return { ok: false, error: 'The download disappeared' };
+    }
+    if (item.state === 'interrupted' || item.error) {
+      return { ok: false, error: `The download failed: ${item.error ?? 'interrupted'}` };
+    }
+    if (item.state === 'complete') {
+      return item.fileSize === 0 && item.bytesReceived === 0 ? { ok: false, error: 'The server sent an empty file' } : { ok: true };
+    }
+    if (item.bytesReceived > 0) {
+      return { ok: true };
+    }
+    if (Date.now() - started > timeout) {
+      return { ok: false, error: 'The server does not send the file' };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+}
+
+let headerRuleId = 1000;
+
+const sameUrl = (a, b) => {
+  try {
+    return new URL(a).href.split('#')[0] === new URL(b).href.split('#')[0];
+  } catch {
+    return a === b;
+  }
+};
+
+// Protected video links check the Referer, and often redirect to a CDN that checks it too:
+// every request of the download (the redirects included) gets the page Referer.
+// Chrome: declarativeNetRequest session rule for non-tab requests while the download starts;
+// Firefox: blocking webRequest on the requests of this download (same requestId on redirects).
+async function withPageReferer(url, pageUrl, run) {
+  const cleanups = [];
+  const requestIds = new Set();
+  const redirects = [];
+
+  if (api.webRequest?.onBeforeRequest) {
+    const track = (details) => {
+      if (sameUrl(details.url, url)) {
+        requestIds.add(details.requestId);
+      }
+    };
+    const redirected = (details) => {
+      if (requestIds.has(details.requestId)) {
+        redirects.push(details.redirectUrl);
+      }
+    };
+    api.webRequest.onBeforeRequest.addListener(track, { urls: ['<all_urls>'] });
+    api.webRequest.onBeforeRedirect.addListener(redirected, { urls: ['<all_urls>'] });
+    cleanups.push(() => {
+      api.webRequest.onBeforeRequest.removeListener(track);
+      api.webRequest.onBeforeRedirect.removeListener(redirected);
+    });
+  }
+
+  if (pageUrl && api.declarativeNetRequest?.updateSessionRules) {
+    const id = headerRuleId++;
+    try {
+      await api.declarativeNetRequest.updateSessionRules({
+        removeRuleIds: [id],
+        addRules: [{
+          id,
+          priority: 1,
+          action: { type: 'modifyHeaders', requestHeaders: [{ header: 'referer', operation: 'set', value: pageUrl }] },
+          condition: { tabIds: [-1], resourceTypes: ['other', 'media', 'xmlhttprequest'] }
+        }]
+      });
+      cleanups.push(() => api.declarativeNetRequest.updateSessionRules({ removeRuleIds: [id] }).catch(() => {}));
+    } catch (error) {
+      console.warn('Referer rule failed', error);
+    }
+  }
+
+  if (pageUrl && api.webRequest?.onBeforeSendHeaders) {
+    const listener = (details) => {
+      if (!requestIds.has(details.requestId) && !sameUrl(details.url, url)) {
+        return {};
+      }
+      requestIds.add(details.requestId);
+      const headers = details.requestHeaders.filter((header) => !/^referer$/i.test(header.name));
+      headers.push({ name: 'Referer', value: pageUrl });
+
+      return { requestHeaders: headers };
+    };
+    try {
+      api.webRequest.onBeforeSendHeaders.addListener(listener, { urls: ['<all_urls>'] }, ['blocking', 'requestHeaders']);
+      cleanups.push(() => api.webRequest.onBeforeSendHeaders.removeListener(listener));
+    } catch {
+      // Chrome MV3 has no blocking webRequest: the session rule above does the job.
+    }
+  }
+
+  try {
+    const result = await run();
+    if (!result.ok && redirects.length > 0) {
+      let host = redirects.at(-1);
+      try {
+        host = new URL(host).host;
+      } catch {
+      }
+      result.error += ` (redirected to ${host})`;
+    }
+
+    return result;
+  } finally {
+    cleanups.forEach((cleanup) => cleanup());
+  }
+}
+
+// One video file through the downloads API, checked until the server really sends it.
+async function downloadVideo(url, name, pageUrl, target = null) {
+  const options = await loadOptions();
+
+  return withPageReferer(url, pageUrl, async () => {
+    let id;
+    try {
+      id = await api.downloads.download({
+        url,
+        filename: buildFilename(url, pageUrl, options.folderBySite, '', name ?? ''),
+        saveAs: options.saveAs,
+        conflictAction: 'uniquify'
+      });
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error) };
+    }
+    const result = await watchDownload(id);
+    if (!result.ok) {
+      api.downloads.erase({ id }).catch(() => {});
+    } else if (target) {
+      followDownload(id, target);
+    }
+
+    return result;
+  });
+}
+
+// Sends the progress of a started download to the page until it ends. Without
+// Content-Length the total stays unknown (totalBytes -1 or 0): then only the size grows.
+async function followDownload(id, { tabId, frameId }) {
+  const send = (progress) => api.tabs.sendMessage(tabId, { type: 'video-progress', ...progress }, { frameId }).catch(() => {});
+
+  for (;;) {
+    const [item] = await api.downloads.search({ id }).catch(() => []);
+    if (!item) {
+      send({ state: 'interrupted', error: 'The download was removed' });
+      return;
+    }
+    const total = item.totalBytes > 0 ? item.totalBytes : (item.fileSize > 0 ? item.fileSize : 0);
+    send({ state: item.state, error: item.error ?? null, received: item.bytesReceived, total });
+    if (item.state !== 'in_progress') {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 700));
+  }
+}
+
 api.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === MENU_IMAGE && info.srcUrl) {
     downloadImages([info.srcUrl], info.pageUrl ?? tab?.url ?? '');
@@ -159,6 +324,12 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }))
       .then(() => sendResponse({ ok: true }), (error) => sendResponse({ ok: false, error: String(error?.message ?? error) }))
       .finally(() => setTimeout(() => URL.revokeObjectURL(blobUrl), 10 * 60 * 1000));
+    return true;
+  }
+
+  if (message?.type === 'download-video') {
+    downloadVideo(message.url, message.name, message.pageUrl ?? sender.tab?.url ?? '', sender.tab ? { tabId: sender.tab.id, frameId: sender.frameId ?? 0 } : null)
+      .then(sendResponse, (error) => sendResponse({ ok: false, error: String(error?.message ?? error) }));
     return true;
   }
 

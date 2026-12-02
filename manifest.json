@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Photo Downloader",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "Find all photos on a page (originals, previews, Instagram reel covers) and download them in one click.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -16,7 +16,9 @@
     "contextMenus",
     "storage",
     "sidePanel",
-    "webRequest"
+    "webRequest",
+    "webRequestBlocking",
+    "declarativeNetRequestWithHostAccess"
   ],
   "background": {
     "service_worker": "background.js",

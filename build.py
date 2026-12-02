@@ -26,6 +26,8 @@ def chrome_manifest(manifest: dict) -> dict:
     manifest.pop('sidebar_action', None)
     manifest.pop('browser_specific_settings', None)
     manifest['background'] = {'service_worker': 'background.js'}
+    # Chrome MV3 has no blocking webRequest: the Referer goes through declarativeNetRequest.
+    manifest['permissions'] = [permission for permission in manifest['permissions'] if permission != 'webRequestBlocking']
 
     return manifest
 

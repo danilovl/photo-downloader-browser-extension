@@ -32,7 +32,18 @@ const photoDownloaderHls = (() => {
           throw new Error(`Server answered ${response.status}`);
         }
 
-        return type === 'text' ? await response.text() : await response.arrayBuffer();
+        if (type === 'text') {
+          return await response.text();
+        }
+
+        // In Firefox content.fetch returns a page-compartment ArrayBuffer (Xray wrapper):
+        // mux.js then fails with "Permission denied to access property constructor".
+        // Copy the bytes into a buffer owned by the content script.
+        const data = new Uint8Array(await response.arrayBuffer());
+        const copy = new Uint8Array(data.byteLength);
+        copy.set(data);
+
+        return copy.buffer;
       } catch (error) {
         lastError = error;
         if (error.fatal) {
